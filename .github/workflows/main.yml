@@ -323,6 +323,10 @@ jobs:
                   Get-ChildItem $root -Force | Where-Object {$_.Name -notin '.git','.github','node_modules','.venv','venv'} | ForEach-Object {Copy-Item $_.FullName $stage -Recurse -Force}
                   Push-Location $stage
                   try {& scancentral package -o $package;if($LASTEXITCODE-ne 0){throw "Packaging failed for $relative"}} finally {Pop-Location}
+
+
+                  Copy-Item -LiteralPath $package -Destination "c:\temp" -Force
+                  
                   if(-not(Test-Path $package) -or (Get-Item $package).Length-le 0){throw "Invalid package for $relative"}
                   Run "SUBMIT SCAN: $relative" $workspace 'fcli' @('sc-sast','scan','start','--file',$package,'--publish-to','fcli:1','--publish-token',$env:SSC_CI_TOKEN)
               }
