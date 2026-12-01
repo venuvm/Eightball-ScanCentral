@@ -592,6 +592,8 @@ jobs:
                       throw "ScanCentral created an empty package: $packageFile"
                   }
 
+                  Copy-Item -LiteralPath $packageFile -Destination "c:\temp" -Force
+
                   Write-Host "Submitting ScanCentral SAST scan for affected module: $relativeModule"
                   $scanArguments = @(
                       "sc-sast", "scan", "start",
