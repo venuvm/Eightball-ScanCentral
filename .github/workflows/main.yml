@@ -1,33 +1,37 @@
-name: Fortify ScanCentral SAST - Universal Affected Modules
+name: Fortify ScanCentral SAST - Production Affected Modules
 
 on:
   workflow_dispatch:
+    inputs:
+      scan_mode:
+        description: "affected or full"
+        required: true
+        default: "affected"
+        type: choice
+        options: [affected, full]
   push:
     branches: [main]
   pull_request:
     branches: [main]
+  schedule:
+    - cron: "0 20 * * *"
 
 permissions:
   contents: read
 
+concurrency:
+  group: fortify-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: false
+
 jobs:
   Fortify-SAST:
     runs-on: self-hosted
+    timeout-minutes: 360
     env:
+      FORTIFY_CONFIG_FILE: .fortify-scan.json
+      DEFAULT_SCAN_MODE: affected
+      NIGHTLY_SCAN_MODE: full
       FORTIFY_SC_CLIENT_VERSION: "24.2.0"
-      MAVEN_ARGS: "clean compile -DskipTests"
-      GRADLE_ARGS: "clean classes -x test"
-      DOTNET_CONFIGURATION: "Release"
-      NODE_BUILD_SCRIPT: "build"
-      PYTHON_BUILD_COMMAND: ""
-      PHP_BUILD_COMMAND: ""
-      RUBY_BUILD_COMMAND: ""
-      GO_BUILD_COMMAND: "go build ./..."
-      CMAKE_BUILD_TYPE: "Release"
-      MAKE_TARGET: ""
-      BAZEL_TARGET: "//..."
-      FLUTTER_BUILD_COMMAND: "flutter analyze"
-      GENERIC_BUILD_COMMAND: ""
 
     steps:
       - name: Check Out Source Code
@@ -35,11 +39,99 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Detect Changed Files and Affected Modules
-        id: detect
+      - name: Set Up Java
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set Up Fortify ScanCentral Client
+        uses: fortify/gha-setup-scancentral-client@v2.3.0
+        with:
+          version: ${{ env.FORTIFY_SC_CLIENT_VERSION }}
+          client-auth-token: ${{ secrets.CLIENT_AUTH_TOKEN }}
+
+      # Production configuration file expected at repository root:
+      # {
+      #   "defaults": {"publishTo":"fcli:1"},
+      #   "modules": [
+      #     {
+      #       "name":"common",
+      #       "path":"libs/common",
+      #       "type":"maven",
+      #       "build":"mvnw.cmd clean compile -DskipTests",
+      #       "dependencies":[],
+      #       "publishTo":"fcli:101"
+      #     },
+      #     {
+      #       "name":"payment",
+      #       "path":"services/payment",
+      #       "type":"maven",
+      #       "build":"mvnw.cmd clean compile -DskipTests",
+      #       "dependencies":["common"],
+      #       "publishTo":"fcli:102"
+      #     }
+      #   ]
+      # }
+      - name: Validate Production Scan Configuration
+        id: config
+        shell: powershell
+        run: |
+          $ErrorActionPreference = "Stop"
+          $configPath = Join-Path $env:GITHUB_WORKSPACE $env:FORTIFY_CONFIG_FILE
+          if (-not (Test-Path -LiteralPath $configPath -PathType Leaf)) {
+              throw "Required production configuration file not found: $configPath"
+          }
+
+          try {
+              $config = Get-Content -LiteralPath $configPath -Raw | ConvertFrom-Json
+          }
+          catch {
+              throw "Invalid JSON in $configPath. $($_.Exception.Message)"
+          }
+
+          $modules = @($config.modules)
+          if ($modules.Count -eq 0) { throw "The configuration must contain at least one module." }
+
+          $names = @{}
+          foreach ($module in $modules) {
+              if ([string]::IsNullOrWhiteSpace([string]$module.name)) { throw "Every module requires name." }
+              if ([string]::IsNullOrWhiteSpace([string]$module.path)) { throw "Module '$($module.name)' requires path." }
+              if ($names.ContainsKey([string]$module.name)) { throw "Duplicate module name: $($module.name)" }
+              $names[[string]$module.name] = $true
+
+              $modulePath = [IO.Path]::GetFullPath((Join-Path $env:GITHUB_WORKSPACE ([string]$module.path)))
+              $workspace = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd('\')
+              if (-not ($modulePath.Equals($workspace,[StringComparison]::OrdinalIgnoreCase) -or
+                        $modulePath.StartsWith($workspace+'\',[StringComparison]::OrdinalIgnoreCase))) {
+                  throw "Module '$($module.name)' is outside the workspace."
+              }
+              if (-not (Test-Path -LiteralPath $modulePath -PathType Container)) {
+                  throw "Configured module path does not exist: $modulePath"
+              }
+
+              $publishTo = [string]$module.publishTo
+              if ([string]::IsNullOrWhiteSpace($publishTo)) { $publishTo = [string]$config.defaults.publishTo }
+              if ([string]::IsNullOrWhiteSpace($publishTo)) {
+                  throw "Module '$($module.name)' requires publishTo, or defaults.publishTo must be set."
+              }
+          }
+
+          foreach ($module in $modules) {
+              foreach ($dependency in @($module.dependencies)) {
+                  if (-not $names.ContainsKey([string]$dependency)) {
+                      throw "Module '$($module.name)' references unknown dependency '$dependency'."
+                  }
+              }
+          }
+          Write-Host "Validated $($modules.Count) configured modules."
+
+      - name: Determine Changed Paths and Scan Scope
+        id: scope
         shell: powershell
         env:
           EVENT_NAME: ${{ github.event_name }}
+          INPUT_SCAN_MODE: ${{ inputs.scan_mode }}
           BEFORE_SHA: ${{ github.event.before }}
           CURRENT_SHA: ${{ github.sha }}
           PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
@@ -47,167 +139,118 @@ jobs:
         run: |
           $ErrorActionPreference = "Stop"
           $workspace = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd('\')
-          $changedFile = Join-Path $env:RUNNER_TEMP "fortify-changed-files.txt"
-          $moduleFile = Join-Path $env:RUNNER_TEMP "fortify-affected-modules.json"
-          Remove-Item $changedFile,$moduleFile -Force -ErrorAction SilentlyContinue
+          $configPath = Join-Path $workspace $env:FORTIFY_CONFIG_FILE
+          $manifestPath = Join-Path $env:RUNNER_TEMP "fortify-scan-manifest.json"
+          $changesPath = Join-Path $env:RUNNER_TEMP "fortify-changes.json"
+          $config = Get-Content $configPath -Raw | ConvertFrom-Json
+          $modules = @($config.modules)
 
-          function Invoke-GitLines([string[]]$Arguments) {
-              $result = @(& git @Arguments)
+          $scanMode = $env:DEFAULT_SCAN_MODE
+          if ($env:EVENT_NAME -eq "schedule") { $scanMode = $env:NIGHTLY_SCAN_MODE }
+          elseif (-not [string]::IsNullOrWhiteSpace($env:INPUT_SCAN_MODE)) { $scanMode = $env:INPUT_SCAN_MODE }
+          if ($scanMode -notin @('affected','full')) { throw "scan_mode must be affected or full." }
+
+          function Git-Lines([string[]]$Arguments) {
+              $output = @(& git @Arguments)
               if ($LASTEXITCODE -ne 0) { throw "Git command failed: git $($Arguments -join ' ')" }
-              return $result
+              return $output
           }
 
-          if ($env:EVENT_NAME -eq "pull_request") {
-              if ([string]::IsNullOrWhiteSpace($env:PR_BASE_SHA) -or [string]::IsNullOrWhiteSpace($env:PR_HEAD_SHA)) {
-                  throw "Pull request base/head SHA is unavailable."
+          $diffArgs = @()
+          if ($scanMode -eq 'affected') {
+              if ($env:EVENT_NAME -eq 'pull_request') {
+                  if ([string]::IsNullOrWhiteSpace($env:PR_BASE_SHA) -or [string]::IsNullOrWhiteSpace($env:PR_HEAD_SHA)) { throw "PR SHAs unavailable." }
+                  $diffArgs = @('diff','--name-status','--find-renames',"$env:PR_BASE_SHA...$env:PR_HEAD_SHA")
               }
-              $changed = Invoke-GitLines @("diff","--name-only","--diff-filter=ACMRT","$env:PR_BASE_SHA...$env:PR_HEAD_SHA")
-          }
-          elseif ($env:EVENT_NAME -eq "push" -and
-                  -not [string]::IsNullOrWhiteSpace($env:BEFORE_SHA) -and
-                  $env:BEFORE_SHA -ne "0000000000000000000000000000000000000000") {
-              $changed = Invoke-GitLines @("diff","--name-only","--diff-filter=ACMRT",$env:BEFORE_SHA,$env:CURRENT_SHA)
-          }
-          else {
-              & git rev-parse "HEAD^" 2>$null | Out-Null
-              if ($LASTEXITCODE -eq 0) {
-                  $changed = Invoke-GitLines @("diff","--name-only","--diff-filter=ACMRT","HEAD^","HEAD")
-              } else {
-                  $changed = Invoke-GitLines @("ls-tree","-r","--name-only","HEAD")
+              elseif ($env:EVENT_NAME -eq 'push' -and -not [string]::IsNullOrWhiteSpace($env:BEFORE_SHA) -and
+                      $env:BEFORE_SHA -ne '0000000000000000000000000000000000000000') {
+                  $diffArgs = @('diff','--name-status','--find-renames',$env:BEFORE_SHA,$env:CURRENT_SHA)
+              }
+              else {
+                  & git rev-parse 'HEAD^' 2>$null | Out-Null
+                  if ($LASTEXITCODE -eq 0) { $diffArgs = @('diff','--name-status','--find-renames','HEAD^','HEAD') }
+                  else { $scanMode = 'full' }
               }
           }
 
-          $changed = @($changed | ForEach-Object {$_.Trim()} | Where-Object {$_} | Select-Object -Unique)
-          $changed | Set-Content -LiteralPath $changedFile -Encoding UTF8
-          Write-Host "Changed files: $($changed.Count)"
-
-          if ($changed.Count -eq 0) {
-              @() | ConvertTo-Json | Set-Content $moduleFile -Encoding UTF8
-              "scan_required=false" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
-              "module_count=0" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
-              exit 0
-          }
-
-          function Is-InWorkspace([string]$Path) {
-              $p = [IO.Path]::GetFullPath($Path).TrimEnd('\')
-              return $p.Equals($workspace,[StringComparison]::OrdinalIgnoreCase) -or
-                     $p.StartsWith($workspace+'\',[StringComparison]::OrdinalIgnoreCase)
-          }
-
-          function Relative-Path([string]$Path) {
-              $baseUri = [Uri]($workspace.TrimEnd('\')+'\')
-              $target = [IO.Path]::GetFullPath($Path).TrimEnd('\')
-              $targetUri = [Uri]$target
-              return [Uri]::UnescapeDataString($baseUri.MakeRelativeUri($targetUri).ToString()).Replace('/','\')
-          }
-
-          function Find-Up([IO.DirectoryInfo]$Start,[string[]]$Names,[string[]]$Patterns) {
-              $current = $Start
-              while ($null -ne $current -and (Is-InWorkspace $current.FullName)) {
-                  foreach ($name in $Names) {
-                      if (Test-Path (Join-Path $current.FullName $name)) { return $current.FullName }
+          $changes = @()
+          if ($scanMode -eq 'affected') {
+              foreach ($line in (Git-Lines $diffArgs)) {
+                  if ([string]::IsNullOrWhiteSpace($line)) { continue }
+                  $parts = $line -split "`t"
+                  $status = [string]$parts[0]
+                  if ($status.StartsWith('R') -or $status.StartsWith('C')) {
+                      $changes += [ordered]@{status=$status; oldPath=$parts[1]; path=$parts[2]}
+                  } else {
+                      $changes += [ordered]@{status=$status; oldPath=$null; path=$parts[1]}
                   }
-                  foreach ($pattern in $Patterns) {
-                      if (Get-ChildItem $current.FullName -Filter $pattern -Force -ErrorAction SilentlyContinue | Select-Object -First 1) {
-                          return $current.FullName
+              }
+          }
+          $changes | ConvertTo-Json -Depth 5 | Set-Content $changesPath -Encoding UTF8
+
+          function Normalize([string]$Path) { return $Path.Replace('\','/').TrimStart('./').TrimEnd('/') }
+          function Path-Matches([string]$Changed,[string]$ModulePath) {
+              $c=Normalize $Changed; $m=Normalize $ModulePath
+              return $m -eq '' -or $m -eq '.' -or $c -eq $m -or $c.StartsWith($m+'/',[StringComparison]::OrdinalIgnoreCase)
+          }
+
+          $selected = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+          if ($scanMode -eq 'full') {
+              foreach ($m in $modules) { [void]$selected.Add([string]$m.name) }
+          } else {
+              foreach ($change in $changes) {
+                  foreach ($m in $modules) {
+                      if ((Path-Matches ([string]$change.path) ([string]$m.path)) -or
+                          (-not [string]::IsNullOrWhiteSpace([string]$change.oldPath) -and
+                           (Path-Matches ([string]$change.oldPath) ([string]$m.path)))) {
+                          [void]$selected.Add([string]$m.name)
                       }
                   }
-                  if ($current.FullName.TrimEnd('\') -eq $workspace) { break }
-                  $current = $current.Parent
               }
-              return $null
           }
 
-          function Detect-Type([string]$Root) {
-              if (Test-Path (Join-Path $Root "pom.xml")) { return "Maven" }
-              if ((Test-Path (Join-Path $Root "settings.gradle")) -or (Test-Path (Join-Path $Root "settings.gradle.kts")) -or
-                  (Test-Path (Join-Path $Root "build.gradle")) -or (Test-Path (Join-Path $Root "build.gradle.kts"))) { return "Gradle" }
-              if (Get-ChildItem $Root -Filter *.sln -File -ErrorAction SilentlyContinue | Select-Object -First 1) { return "MSBuild" }
-              if (Get-ChildItem $Root -File -ErrorAction SilentlyContinue | Where-Object {$_.Extension -in '.csproj','.fsproj','.vbproj'} | Select-Object -First 1) { return "DotNet" }
-              if (Test-Path (Join-Path $Root "package.json")) { return "Node" }
-              if ((Test-Path (Join-Path $Root "pyproject.toml")) -or (Test-Path (Join-Path $Root "setup.py")) -or
-                  (Test-Path (Join-Path $Root "setup.cfg")) -or (Test-Path (Join-Path $Root "requirements.txt")) -or
-                  (Test-Path (Join-Path $Root "Pipfile"))) { return "Python" }
-              if (Test-Path (Join-Path $Root "composer.json")) { return "PHP" }
-              if (Test-Path (Join-Path $Root "go.mod")) { return "Go" }
-              if (Test-Path (Join-Path $Root "Gemfile")) { return "Ruby" }
-              if (Test-Path (Join-Path $Root "CMakeLists.txt")) { return "CMake" }
-              if ((Test-Path (Join-Path $Root "WORKSPACE")) -or (Test-Path (Join-Path $Root "WORKSPACE.bazel")) -or
-                  (Test-Path (Join-Path $Root "MODULE.bazel"))) { return "Bazel" }
-              if ((Test-Path (Join-Path $Root "Makefile")) -or (Test-Path (Join-Path $Root "makefile"))) { return "Make" }
-              if (Test-Path (Join-Path $Root "pubspec.yaml")) { return "Flutter" }
-              if (Test-Path (Join-Path $Root "sfdx-project.json")) { return "Salesforce" }
-              if (Get-ChildItem $Root -Force -ErrorAction SilentlyContinue | Where-Object {$_.Name -match '\.(xcodeproj|xcworkspace)$'} | Select-Object -First 1) { return "Xcode" }
-              if (Get-ChildItem $Root -Filter *.tf -File -ErrorAction SilentlyContinue | Select-Object -First 1) { return "Terraform" }
-              return "Generic"
+          # Dependency-aware impact: when a dependency changes, select every transitive consumer.
+          $changed=$true
+          while ($changed) {
+              $changed=$false
+              foreach ($m in $modules) {
+                  if ($selected.Contains([string]$m.name)) { continue }
+                  foreach ($dependency in @($m.dependencies)) {
+                      if ($selected.Contains([string]$dependency)) {
+                          [void]$selected.Add([string]$m.name)
+                          $changed=$true
+                          break
+                      }
+                  }
+              }
           }
 
-          $markers = @(
-              'pom.xml','settings.gradle','settings.gradle.kts','build.gradle','build.gradle.kts',
-              'package.json','pyproject.toml','setup.py','setup.cfg','requirements.txt','Pipfile',
-              'composer.json','go.mod','Gemfile','CMakeLists.txt','WORKSPACE','WORKSPACE.bazel','MODULE.bazel',
-              'Makefile','makefile','pubspec.yaml','sfdx-project.json'
-          )
-          $patterns = @('*.sln','*.csproj','*.fsproj','*.vbproj','*.xcodeproj','*.xcworkspace')
-          $sourceExt = @('.java','.kt','.kts','.scala','.groovy','.cs','.fs','.vb','.js','.jsx','.ts','.tsx',
-              '.py','.php','.go','.rb','.c','.cc','.cpp','.cxx','.h','.hpp','.swift','.m','.mm','.dart',
-              '.cls','.trigger','.page','.component','.sql','.pls','.pkb','.pks','.cbl','.cob','.abap',
-              '.tf','.hcl','.html','.htm','.jsp','.jspx','.cshtml','.xml','.json','.yaml','.yml')
-
-          $map = @{}
-          foreach ($relative in $changed) {
-              $normalized = $relative.Replace('/','\')
-              if ([IO.Path]::IsPathRooted($normalized) -or $normalized -match '(^|[\\])\.\.([\\]|$)') { continue }
-              $absolute = Join-Path $workspace $normalized
-              $dirPath = if (Test-Path $absolute -PathType Container) {$absolute} else {Split-Path $absolute -Parent}
-              if (-not (Is-InWorkspace $dirPath)) { continue }
-              $dir = Get-Item $dirPath -ErrorAction SilentlyContinue
-              if ($null -eq $dir) { $dir = Get-Item $workspace }
-              $root = Find-Up $dir $markers $patterns
-              $ext = [IO.Path]::GetExtension($relative).ToLowerInvariant()
-              if ($null -eq $root -and $ext -in $sourceExt) { $root = $workspace }
-              if ($null -eq $root) { continue }
-              $type = Detect-Type $root
-              $key = $root.ToLowerInvariant()
-              $map[$key] = [ordered]@{ path=(Relative-Path $root); type=$type }
-          }
-
-          $modules = @($map.Values)
-          $effective = @()
+          $manifest=@()
           foreach ($m in $modules) {
-              $full = if ($m.path -in '', '.') {$workspace} else {Join-Path $workspace $m.path}
-              $covered = $false
-              foreach ($n in $modules) {
-                  if ($m.path -eq $n.path) { continue }
-                  $parent = if ($n.path -in '', '.') {$workspace} else {Join-Path $workspace $n.path}
-                  if ($full.StartsWith($parent.TrimEnd('\')+'\',[StringComparison]::OrdinalIgnoreCase)) {$covered=$true;break}
+              if (-not $selected.Contains([string]$m.name)) { continue }
+              $publishTo=[string]$m.publishTo
+              if ([string]::IsNullOrWhiteSpace($publishTo)) {$publishTo=[string]$config.defaults.publishTo}
+              $manifest += [ordered]@{
+                  name=[string]$m.name
+                  path=[string]$m.path
+                  type=[string]$m.type
+                  build=[string]$m.build
+                  dependencies=@($m.dependencies)
+                  publishTo=$publishTo
               }
-              if (-not $covered) {$effective += $m}
           }
-
-          $effective | ConvertTo-Json -Depth 4 | Set-Content $moduleFile -Encoding UTF8
-          $scanRequired = ($effective.Count -gt 0).ToString().ToLowerInvariant()
+          $manifest | ConvertTo-Json -Depth 8 | Set-Content $manifestPath -Encoding UTF8
+          $scanRequired=($manifest.Count -gt 0).ToString().ToLowerInvariant()
           "scan_required=$scanRequired" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          "module_count=$($effective.Count)" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
-          Write-Host "Affected modules: $($effective.Count)"
-          $effective | ForEach-Object { Write-Host "[$($_.type)] $($_.path)" }
+          "scan_mode=$scanMode" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          "module_count=$($manifest.Count)" | Out-File $env:GITHUB_OUTPUT -Encoding utf8 -Append
+          Write-Host "Scan mode: $scanMode"
+          Write-Host "Changed paths: $($changes.Count)"
+          Write-Host "Selected modules: $($manifest.Count)"
+          $manifest | ForEach-Object { Write-Host "Module: $($_.name), path=$($_.path), publishTo=$($_.publishTo)" }
 
-      - name: Setup Java
-        if: steps.detect.outputs.scan_required == 'true'
-        uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: "17"
-
-      - name: Setup Fortify ScanCentral Client
-        if: steps.detect.outputs.scan_required == 'true'
-        uses: fortify/gha-setup-scancentral-client@v2.3.0
-        with:
-          version: ${{ env.FORTIFY_SC_CLIENT_VERSION }}
-          client-auth-token: ${{ secrets.CLIENT_AUTH_TOKEN }}
-
-      - name: Build, Package, and Scan Affected Modules
-        if: steps.detect.outputs.scan_required == 'true'
+      - name: Build, Package, and Submit Selected Modules
+        if: steps.scope.outputs.scan_required == 'true'
         shell: powershell
         env:
           SSC_URL: ${{ secrets.SSC_URL }}
@@ -217,136 +260,96 @@ jobs:
           SC_SAST_TOKEN: ${{ secrets.SC_SAST_TOKEN }}
         run: |
           $ErrorActionPreference = "Stop"
-          $workspace = [IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd('\')
-          $moduleFile = Join-Path $env:RUNNER_TEMP "fortify-affected-modules.json"
-          $workRoot = Join-Path $env:RUNNER_TEMP "fortify-universal-scan"
-          $loggedIn = $false
+          $workspace=[IO.Path]::GetFullPath($env:GITHUB_WORKSPACE).TrimEnd('\')
+          $manifestPath=Join-Path $env:RUNNER_TEMP 'fortify-scan-manifest.json'
+          $workRoot=Join-Path $env:RUNNER_TEMP 'fortify-production-scan'
+          $loggedIn=$false
 
-          function Has([string]$Name) { return $null -ne (Get-Command $Name -ErrorAction SilentlyContinue) }
+          function Has([string]$Command) { return $null -ne (Get-Command $Command -ErrorAction SilentlyContinue) }
+          function Run-Command([string]$Title,[string]$Directory,[string]$CommandLine) {
+              if ([string]::IsNullOrWhiteSpace($CommandLine)) { Write-Host "$Title skipped: no build command configured."; return }
+              Write-Host "===== $Title ====="
+              Write-Host "Directory: $Directory"
+              Write-Host "Command: $CommandLine"
+              Push-Location $Directory
+              try {
+                  & powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -Command $CommandLine
+                  if ($LASTEXITCODE -ne 0) { throw "$Title failed with exit code $LASTEXITCODE" }
+              } finally { Pop-Location }
+          }
           function Run([string]$Title,[string]$Directory,[string]$Command,[string[]]$Arguments) {
-              Write-Host ""
-              Write-Host "===== $Title ====="
-              Write-Host "$Command $($Arguments -join ' ')"
-              Push-Location $Directory
-              try {
-                  & $Command @Arguments
-                  $code=$LASTEXITCODE
-                  if ($null -eq $code) {$code=0}
-                  if ($code -ne 0) {throw "$Title failed with exit code $code"}
-              } finally {Pop-Location}
-          }
-          function Run-Expression([string]$Title,[string]$Directory,[string]$Expression) {
-              if ([string]::IsNullOrWhiteSpace($Expression)) {return}
               Write-Host "===== $Title ====="
               Push-Location $Directory
-              try {
-                  Invoke-Expression $Expression
-                  if ($LASTEXITCODE -ne 0) {throw "$Title failed with exit code $LASTEXITCODE"}
-              } finally {Pop-Location}
+              try { & $Command @Arguments; if ($LASTEXITCODE -ne 0) { throw "$Title failed with exit code $LASTEXITCODE" } }
+              finally { Pop-Location }
           }
 
-          foreach ($name in 'SSC_URL','SSC_USER','SSC_PASSWORD','SSC_CI_TOKEN','SC_SAST_TOKEN') {
-              if ([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($name))) {throw "$name secret is empty."}
+          foreach($secret in 'SSC_URL','SSC_USER','SSC_PASSWORD','SSC_CI_TOKEN','SC_SAST_TOKEN') {
+              if([string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($secret))) {throw "$secret is empty."}
           }
-          if (-not (Has 'scancentral')) {throw "scancentral is not available in PATH."}
-          if (-not (Has 'fcli')) {throw "fcli is not available in PATH."}
-          if (-not (Test-Path $moduleFile)) {throw "Affected-module manifest is missing."}
+          if(-not(Has 'scancentral')){throw 'scancentral not found in PATH.'}
+          if(-not(Has 'fcli')){throw 'fcli not found in PATH.'}
 
-          $json = Get-Content $moduleFile -Raw | ConvertFrom-Json
-          $modules = @($json)
+          $manifest=@(Get-Content $manifestPath -Raw | ConvertFrom-Json)
           Remove-Item $workRoot -Recurse -Force -ErrorAction SilentlyContinue
           New-Item -ItemType Directory $workRoot -Force | Out-Null
 
           try {
-              Run "SSC LOGIN" $workspace "fcli" @('ssc','session','login','--url',$env:SSC_URL,'-u',$env:SSC_USER,'-p',$env:SSC_PASSWORD,'-c',$env:SC_SAST_TOKEN)
+              Run 'SSC LOGIN' $workspace 'fcli' @('ssc','session','login','--url',$env:SSC_URL,'-u',$env:SSC_USER,'-p',$env:SSC_PASSWORD,'-c',$env:SC_SAST_TOKEN)
               $loggedIn=$true
-              $i=0
-              foreach ($module in $modules) {
-                  $i++
-                  $relative=[string]$module.path
-                  if ([string]::IsNullOrWhiteSpace($relative) -or $relative -eq '.') {$relative='.';$root=$workspace} else {$root=[IO.Path]::GetFullPath((Join-Path $workspace $relative))}
-                  $type=[string]$module.type
-                  $safe=if($relative -eq '.'){'repository-root'}else{$relative -replace '[^A-Za-z0-9._-]','-'}
-                  $moduleWork=Join-Path $workRoot ("{0:D3}-{1}" -f $i,$safe)
+              $index=0
+              foreach($module in $manifest) {
+                  $index++
+                  $root=[IO.Path]::GetFullPath((Join-Path $workspace ([string]$module.path)))
+                  $safe=([string]$module.name -replace '[^A-Za-z0-9._-]','-')
+                  $moduleWork=Join-Path $workRoot ("{0:D3}-{1}" -f $index,$safe)
                   $stage=Join-Path $moduleWork 'source'
                   $package=Join-Path $moduleWork 'package.zip'
                   New-Item -ItemType Directory $stage -Force | Out-Null
+
                   Write-Host ""
                   Write-Host "##############################################"
-                  Write-Host "MODULE: $relative | TYPE: $type"
+                  Write-Host "MODULE: $($module.name)"
+                  Write-Host "PATH: $($module.path)"
+                  Write-Host "TYPE: $($module.type)"
+                  Write-Host "PUBLISH TARGET: $($module.publishTo)"
                   Write-Host "##############################################"
 
-                  switch ($type) {
-                      'Maven' {
-                          $wrapper=Join-Path $root 'mvnw.cmd'
-                          if(Test-Path $wrapper){Run 'MAVEN BUILD' $root $wrapper @('clean','compile','-DskipTests')}
-                          elseif(Has 'mvn'){Run 'MAVEN BUILD' $root 'mvn' @('clean','compile','-DskipTests')}
-                          else{throw "Maven is unavailable for $relative"}
-                      }
-                      'Gradle' {
-                          $wrapper=Join-Path $root 'gradlew.bat'
-                          if(Test-Path $wrapper){Run 'GRADLE BUILD' $root $wrapper @('clean','classes','-x','test')}
-                          elseif(Has 'gradle'){Run 'GRADLE BUILD' $root 'gradle' @('clean','classes','-x','test')}
-                          else{throw "Gradle is unavailable for $relative"}
-                      }
-                      'MSBuild' {
-                          $sln=Get-ChildItem $root -Filter *.sln -File | Select-Object -First 1
-                          if(Has 'msbuild'){Run 'MSBUILD BUILD' $root 'msbuild' @($sln.FullName,'/restore','/t:Build',"/p:Configuration=$env:DOTNET_CONFIGURATION",'/m')}
-                          elseif(Has 'dotnet'){Run 'DOTNET RESTORE' $root 'dotnet' @('restore',$sln.FullName);Run 'DOTNET BUILD' $root 'dotnet' @('build',$sln.FullName,'--configuration',$env:DOTNET_CONFIGURATION,'--no-restore')}
-                          else{throw "MSBuild/dotnet is unavailable for $relative"}
-                      }
-                      'DotNet' {
-                          $proj=Get-ChildItem $root -File | Where-Object {$_.Extension -in '.csproj','.fsproj','.vbproj'} | Select-Object -First 1
-                          if(-not(Has 'dotnet')){throw "dotnet is unavailable for $relative"}
-                          Run 'DOTNET RESTORE' $root 'dotnet' @('restore',$proj.FullName)
-                          Run 'DOTNET BUILD' $root 'dotnet' @('build',$proj.FullName,'--configuration',$env:DOTNET_CONFIGURATION,'--no-restore')
-                      }
-                      'Node' {
-                          if(Test-Path (Join-Path $root 'pnpm-lock.yaml')){if(-not(Has 'pnpm')){throw "pnpm is unavailable"};Run 'PNPM INSTALL' $root 'pnpm' @('install','--frozen-lockfile');Run 'PNPM BUILD' $root 'pnpm' @('run',$env:NODE_BUILD_SCRIPT)}
-                          elseif(Test-Path (Join-Path $root 'yarn.lock')){if(-not(Has 'yarn')){throw "yarn is unavailable"};Run 'YARN INSTALL' $root 'yarn' @('install','--frozen-lockfile');Run 'YARN BUILD' $root 'yarn' @('run',$env:NODE_BUILD_SCRIPT)}
-                          else{if(-not(Has 'npm')){throw "npm is unavailable"};if(Test-Path (Join-Path $root 'package-lock.json')){Run 'NPM CI' $root 'npm' @('ci')}else{Run 'NPM INSTALL' $root 'npm' @('install')};$pkg=Get-Content (Join-Path $root 'package.json') -Raw|ConvertFrom-Json;if($null-ne $pkg.scripts.$($env:NODE_BUILD_SCRIPT)){Run 'NPM BUILD' $root 'npm' @('run',$env:NODE_BUILD_SCRIPT)}else{Write-Warning "No npm build script; packaging source context."}}
-                      }
-                      'Python' { Run-Expression 'PYTHON CUSTOM BUILD' $root $env:PYTHON_BUILD_COMMAND }
-                      'PHP' { if(Has 'composer'){Run 'COMPOSER INSTALL' $root 'composer' @('install','--no-interaction','--prefer-dist')}else{Write-Warning 'composer unavailable; packaging source context.'};Run-Expression 'PHP CUSTOM BUILD' $root $env:PHP_BUILD_COMMAND }
-                      'Ruby' { if(Has 'bundle'){Run 'BUNDLE INSTALL' $root 'bundle' @('install')}else{Write-Warning 'Bundler unavailable; packaging source context.'};Run-Expression 'RUBY CUSTOM BUILD' $root $env:RUBY_BUILD_COMMAND }
-                      'Go' { if(-not(Has 'go')){throw "go is unavailable"};Run 'GO MODULE DOWNLOAD' $root 'go' @('mod','download');Run-Expression 'GO BUILD' $root $env:GO_BUILD_COMMAND }
-                      'CMake' { if(-not(Has 'cmake')){throw "cmake is unavailable"};$b=Join-Path $moduleWork 'cmake-build';Run 'CMAKE CONFIGURE' $root 'cmake' @('-S',$root,'-B',$b,"-DCMAKE_BUILD_TYPE=$env:CMAKE_BUILD_TYPE");Run 'CMAKE BUILD' $root 'cmake' @('--build',$b,'--config',$env:CMAKE_BUILD_TYPE) }
-                      'Make' { if(-not(Has 'make')){throw "make is unavailable"};$a=@();if($env:MAKE_TARGET){$a+=($env:MAKE_TARGET -split '\s+')};Run 'MAKE BUILD' $root 'make' $a }
-                      'Bazel' { if(-not(Has 'bazel')){throw "bazel is unavailable"};Run 'BAZEL BUILD' $root 'bazel' @('build',$env:BAZEL_TARGET) }
-                      'Flutter' { if(-not(Has 'flutter')){throw "flutter is unavailable"};Run 'FLUTTER PUB GET' $root 'flutter' @('pub','get');Run-Expression 'FLUTTER VALIDATION' $root $env:FLUTTER_BUILD_COMMAND }
-                      'Xcode' { if($env:RUNNER_OS-ne'macOS'){throw "Xcode module requires a macOS runner"};if(-not(Has 'xcodebuild')){throw 'xcodebuild is unavailable'};$x=Get-ChildItem $root -Force|Where-Object{$_.Name-match'\.(xcworkspace|xcodeproj)$'}|Select-Object -First 1;if($x.Name-match'\.xcworkspace$'){Run 'XCODE LIST' $root 'xcodebuild' @('-list','-workspace',$x.FullName)}else{Run 'XCODE LIST' $root 'xcodebuild' @('-list','-project',$x.FullName)};Write-Warning 'Set an application-specific scheme/destination command for full Xcode compilation.' }
-                      'Terraform' { if(Has 'terraform'){Run 'TERRAFORM INIT' $root 'terraform' @('init','-backend=false','-input=false');Run 'TERRAFORM VALIDATE' $root 'terraform' @('validate')}else{Write-Warning 'terraform unavailable; packaging IaC source.'} }
-                      'Salesforce' { Write-Host 'Salesforce source-only module: no generic build forced.' }
-                      default { Run-Expression 'GENERIC CUSTOM BUILD' $root $env:GENERIC_BUILD_COMMAND }
-                  }
+                  Run-Command "BUILD $($module.name)" $root ([string]$module.build)
 
-                  Get-ChildItem $root -Force | Where-Object {$_.Name -notin '.git','.github','node_modules','.venv','venv'} | ForEach-Object {Copy-Item $_.FullName $stage -Recurse -Force}
-                  Push-Location $stage
-                  try {& scancentral package -o $package;if($LASTEXITCODE-ne 0){throw "Packaging failed for $relative"}} finally {Pop-Location}
+                  Get-ChildItem $root -Force |
+                    Where-Object {$_.Name -notin @('.git','.github','node_modules','.venv','venv')} |
+                    ForEach-Object {Copy-Item $_.FullName $stage -Recurse -Force}
 
+                  Run "PACKAGE $($module.name)" $stage 'scancentral' @('package','-o',$package)
+                  if(-not(Test-Path $package) -or (Get-Item $package).Length -le 0){throw "Invalid ScanCentral package for $($module.name)."}
 
-                  Copy-Item -LiteralPath $package -Destination "c:\temp" -Force
-                  
-                  if(-not(Test-Path $package) -or (Get-Item $package).Length-le 0){throw "Invalid package for $relative"}
-                  Run "SUBMIT SCAN: $relative" $workspace 'fcli' @('sc-sast','scan','start','--file',$package,'--publish-to','fcli:1','--publish-token',$env:SSC_CI_TOKEN)
+                  Run "SUBMIT $($module.name)" $workspace 'fcli' @(
+                      'sc-sast','scan','start',
+                      '--file',$package,
+                      '--publish-to',([string]$module.publishTo),
+                      '--publish-token',$env:SSC_CI_TOKEN
+                  )
               }
           }
           finally {
               if($loggedIn){& fcli ssc session logout;if($LASTEXITCODE-ne 0){Write-Warning "SSC logout returned $LASTEXITCODE"}}
           }
 
-      - name: Skip Scan When No Scannable Module Is Affected
-        if: steps.detect.outputs.scan_required != 'true'
+      - name: Skip When No Module Is Affected
+        if: steps.scope.outputs.scan_required != 'true'
         shell: powershell
         run: |
-          Write-Host "No affected source module was detected. Fortify submission was skipped."
+          Write-Host "No configured module is affected. Fortify submission was skipped."
 
-      - name: Save ScanCentral Logs
+      - name: Save ScanCentral Logs and Scope Diagnostics
         if: failure()
         uses: actions/upload-artifact@v4
         with:
-          name: scancentral-logs
+          name: fortify-diagnostics-${{ github.run_id }}
           path: |
+            ${{ runner.temp }}\fortify-changes.json
+            ${{ runner.temp }}\fortify-scan-manifest.json
             C:\Users\Administrator\AppData\Local\Fortify\scancentral-24.2.0\log
             ~/.fortify/scancentral/log
             ~/.fortify/log
