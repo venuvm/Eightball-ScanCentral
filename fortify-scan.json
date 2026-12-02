@@ -1,0 +1,43 @@
+{
+  "defaults": {
+    "publishTo": "fcli:1"
+  },
+  "modules": [
+    {
+      "name": "common",
+      "path": "libs/common",
+      "type": "maven",
+      "build": ".\\mvnw.cmd clean compile -DskipTests",
+      "dependencies": [],
+      "publishTo": "fcli:101"
+    },
+    {
+      "name": "payment",
+      "path": "services/payment",
+      "type": "maven",
+      "build": ".\\mvnw.cmd clean compile -DskipTests",
+      "dependencies": [
+        "common"
+      ],
+      "publishTo": "fcli:102"
+    },
+    {
+      "name": "customer-api",
+      "path": "services/customer-api",
+      "type": "gradle",
+      "build": ".\\gradlew.bat clean classes -x test",
+      "dependencies": [
+        "common"
+      ],
+      "publishTo": "fcli:103"
+    },
+    {
+      "name": "frontend",
+      "path": "frontend",
+      "type": "node",
+      "build": "npm ci; if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }; npm run build",
+      "dependencies": [],
+      "publishTo": "fcli:104"
+    }
+  ]
+}
